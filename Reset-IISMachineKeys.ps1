@@ -5,9 +5,8 @@
 # Keys : backs up and verifies, waits for your manual check, then writes ONE new explicit machineKey in the
 #        .NET root web.config files and removes app-level machineKey nodes so every app inherits it.
 # Workflow: run, choose P (dry run, then real) -> reboot -> run, choose K (dry run, then real). Run elevated.
-
 $ErrorActionPreference = 'Stop'
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) { throw 'Run as Administrator.' }
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run as Administrator.' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $base = 'C:\Temp\MachineKeyBackups'
 $dir  = Join-Path $base ('backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -48,6 +47,7 @@ $kbTable = @{
     '22631' = @{ '481' = 'KB5137286' }                       # Win 11 23H2
     '26100' = @{ '481' = 'KB5137282' }                       # Server 2025 / Win 11 24H2
     '26200' = @{ '481' = 'KB5137282' }                       # Win 11 25H2
+    '26300' = @{ '481' = 'KB5137299' }                       # Win 11 26H2
 }
 $osTag = if ($os.Caption -match 'Server (\d{4})') { "Server $($Matches[1])" } else { 'Windows' }
 $fx = if ($rel -ge 533320) { '481' } elseif ($rel -ge 528040) { '48' } else { 'old' }
