@@ -1,6 +1,6 @@
 ## Written in part by AI. Verify and test before production use. Windows PowerShell 5.1. ##
-# Patch: MSRC API -> KBs for this OS/.NET -> skip if file versions already fixed -> install via Windows Update
-#        Agent, catalog fallback -> verify file versions.
+# Patch: MSRC API -> KBs for this OS/.NET -> skip if file versions already fixed -> download from the
+#        Microsoft Update Catalog -> verify signature -> install with wusa -> verify file versions.
 # Keys : (only for machineKey-theft CVEs) backs up, waits for manual check, writes ONE new explicit machineKey
 #        in the .NET root web.config files and removes app-level machineKey nodes.
 # Workflow: run P (dry run, then real) -> reboot -> run P again to verify -> run K if needed. Run elevated.
@@ -128,7 +128,7 @@ if ($choice -eq 'P') {
     if ($need.Count -eq 0) { Log 'All matched KBs are satisfied by the installed file versions. Nothing to install.'; return }
     $sel = @(); foreach ($kb in $need) { if (Ask-YN "Install $kb ?" $true) { $sel += $kb } }
     if ($sel.Count -eq 0) { Log 'Nothing selected.'; return }
-    if ($DryRun) { Log "[DRY RUN] Would install: $($sel -join ', ') (Windows Update Agent first, catalog as fallback)."; return }
+    if ($DryRun) { Log "[DRY RUN] Would download from the Microsoft Update Catalog and install: $($sel -join ', ')"; return }
 
     $restoreDefer = $null
     if ($defCur -and $defCur.DeferQualityUpdates -eq 1 -and $defCur.DeferQualityUpdatesPeriodInDays -gt 0) {
@@ -140,26 +140,7 @@ if ($choice -eq 'P') {
     }
     $reboot = $false
     try {
-        # 1. Windows Update Agent
-        $s = New-Object -ComObject Microsoft.Update.Session
-        $res = $s.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
-        $col = New-Object -ComObject Microsoft.Update.UpdateColl; $viaCatalog = @()
         foreach ($kb in $sel) {
-            $m = @($res.Updates | Where-Object { ($_.KBArticleIDs | ForEach-Object { "KB$_" }) -contains $kb -or $_.Title -match $kb })
-            if ($m.Count -gt 0) { foreach ($u in $m) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$col.Add($u); Log "Windows Update offers: $($u.Title)" } }
-            else { Log "$kb not offered by the update source; will use the catalog."; $viaCatalog += $kb }
-        }
-        if ($col.Count -gt 0) {
-            Log 'Downloading via Windows Update...'
-            $dn = $s.CreateUpdateDownloader(); $dn.Updates = $col
-            if ($dn.Download().ResultCode -ne 2) { throw 'Windows Update download failed.' }
-            Log 'Installing via Windows Update...'
-            $ins = $s.CreateUpdateInstaller(); $ins.Updates = $col; $ins.ForceQuiet = $true; $r = $ins.Install()
-            for ($i = 0; $i -lt $col.Count; $i++) { Log ("{0} | result {1} (2=ok)" -f $col.Item($i).Title, $r.GetUpdateResult($i).ResultCode) }
-            if ($r.RebootRequired) { $reboot = $true }
-        }
-        # 2. Catalog fallback
-        foreach ($kb in $viaCatalog) {
             Log "Searching the Microsoft Update Catalog for $kb..."
             $html = (Invoke-WebRequest -UseBasicParsing -Uri "https://www.catalog.update.microsoft.com/Search.aspx?q=$kb").Content
             $rx = [regex]"<a[^>]*id=['""]([0-9a-fA-F-]{36})_link['""][^>]*>\s*([^<]+?)\s*</a>"
@@ -185,6 +166,7 @@ if ($choice -eq 'P') {
             Log ("Downloaded {0:N1} MB" -f ((Get-Item $file).Length / 1MB))
             $sig = Get-AuthenticodeSignature -FilePath $file
             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { Log "Signature check failed for $kb ($($sig.Status)). Not installing."; continue }
+            Log "Installing $kb..."
             $p = Start-Process wusa.exe -ArgumentList "`"$file`" /quiet /norestart" -Wait -PassThru
             Log "$kb wusa exit code $($p.ExitCode) (0 = ok, 3010 = ok reboot needed, 2359302 = already installed, 2149842967 = not applicable)"
             if ($p.ExitCode -eq 3010) { $reboot = $true }
