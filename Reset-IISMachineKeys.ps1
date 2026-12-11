@@ -1,13 +1,13 @@
-## Written in part by AI. Verify and test before production use. ##
-# Fully prompt driven. Shows OS, .NET Framework and patch status, then asks what to do.
-# Patch: picks the KB for CVE-2026-142748 from the MSRC table, downloads it from the Microsoft Update Catalog,
-#        verifies the signature, installs it, confirms, offers a reboot.
-# Keys : backs up and verifies, waits for your manual check, then writes ONE new explicit machineKey in the
-#        .NET root web.config files and removes app-level machineKey nodes so every app inherits it.
-# Workflow: run, choose P (dry run, then real) -> reboot -> run, choose K (dry run, then real). Run elevated.
+## Written in part by AI. Verify and test before production use. Windows PowerShell 5.1. ##
+# Patch: MSRC API -> KBs for this OS/.NET -> skip if file versions already fixed -> install via Windows Update
+#        Agent, catalog fallback -> verify file versions.
+# Keys : (only for machineKey-theft CVEs) backs up, waits for manual check, writes ONE new explicit machineKey
+#        in the .NET root web.config files and removes app-level machineKey nodes.
+# Workflow: run P (dry run, then real) -> reboot -> run P again to verify -> run K if needed. Run elevated.
 $ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run as Administrator.' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
 $base = 'C:\Temp\MachineKeyBackups'
 $dir  = Join-Path $base ('backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -22,96 +22,182 @@ function Ask-YN($q, [bool]$default) {
 }
 Log "Computer=$env:COMPUTERNAME"
 
-# ---------------- STATUS REPORT ----------------
+# ---------------- STATUS ----------------
 $os = Get-CimInstance Win32_OperatingSystem
-$build = [string]$os.BuildNumber
-Log "OS: $($os.Caption) build $build"
+Log "OS: $($os.Caption) build $($os.BuildNumber)"
 $ndp = 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP'
-$found = @()
-if ((Get-ItemProperty "$ndp\v2.0.50727" -ErrorAction SilentlyContinue).Install -eq 1) { $found += '2.0' }
-if ((Get-ItemProperty "$ndp\v3.5" -ErrorAction SilentlyContinue).Install -eq 1) { $found += '3.5' }
+$has20 = ((Get-ItemProperty "$ndp\v2.0.50727" -ErrorAction SilentlyContinue).Install -eq 1)
+$has35 = ((Get-ItemProperty "$ndp\v3.5" -ErrorAction SilentlyContinue).Install -eq 1)
 $rel = [int](Get-ItemProperty "$ndp\v4\Full" -ErrorAction SilentlyContinue).Release
+$v4name = $null
 if ($rel) {
     $map = @(@(533320,'4.8.1'),@(528040,'4.8'),@(461808,'4.7.2'),@(461308,'4.7.1'),@(460798,'4.7'),@(394802,'4.6.2'),@(394254,'4.6.1'),@(393295,'4.6'),@(379893,'4.5.2'),@(378675,'4.5.1'),@(378389,'4.5'))
-    $found += "$(($map | Where-Object { $rel -ge $_[0] } | Select-Object -First 1)[1]) (release $rel)"
+    $v4name = ($map | Where-Object { $rel -ge $_[0] } | Select-Object -First 1)[1]
 }
-Log ".NET Framework installed: $(if ($found) { $found -join ', ' } else { 'none detected' })"
-
-# KB table from the MSRC page for CVE-2026-142748 (keys: OS build, then .NET: 481, 48, or old = 4.6.2-4.7.2)
-$kbTable = @{
-    '14393' = @{ '48' = 'KB5137295'; 'old' = 'KB5134786' }   # Server 2016 / Win 10 1607
-    '17763' = @{ '48' = 'KB5137289'; 'old' = 'KB5137290' }   # Server 2019 / Win 10 1809
-    '19044' = @{ '481' = 'KB5137285'; '48' = 'KB5137288' }   # Win 10 21H2
-    '19045' = @{ '481' = 'KB5137285'; '48' = 'KB5137288' }   # Win 10 22H2
-    '20348' = @{ '481' = 'KB5137284'; '48' = 'KB5137287' }   # Server 2022
-    '22631' = @{ '481' = 'KB5137286' }                       # Win 11 23H2
-    '26100' = @{ '481' = 'KB5137282' }                       # Server 2025 / Win 11 24H2
-    '26200' = @{ '481' = 'KB5137282' }                       # Win 11 25H2
-    '26300' = @{ '481' = 'KB5137299' }                       # Win 11 26H2
+$inst = @(); if ($has20) { $inst += '2.0' }; if ($has35) { $inst += '3.5' }; if ($v4name) { $inst += "$v4name (release $rel)" }
+Log ".NET Framework installed: $(if ($inst) { $inst -join ', ' } else { 'none detected' })"
+$fw = "$env:WINDIR\Microsoft.NET\Framework64"
+function Get-FileVer($p) { if (Test-Path -LiteralPath $p) { [string](Get-Item -LiteralPath $p).VersionInfo.FileVersionRaw } else { $null } }
+function Show-FileVers {
+    $a = Get-FileVer "$fw\v2.0.50727\mscorlib.dll"; $b = Get-FileVer "$fw\v4.0.30319\mscorlib.dll"
+    Log "File versions: 2.0/3.5 mscorlib = $(if ($a) {$a} else {'not found'}); 4.x mscorlib = $(if ($b) {$b} else {'not found'})"
 }
-$osTag = if ($os.Caption -match 'Server (\d{4})') { "Server $($Matches[1])" } else { 'Windows' }
-$fx = if ($rel -ge 533320) { '481' } elseif ($rel -ge 528040) { '48' } else { 'old' }
-$kb = $null
-if ($kbTable.ContainsKey($build) -and $kbTable[$build].ContainsKey($fx)) { $kb = $kbTable[$build][$fx] }
-if ($kb) { Log "Required update for this OS and .NET version: $kb" }
-else { Log "No KB in the script's table for build $build with .NET '$fx'. Check the MSRC page and patch manually." }
-
-$patchInstalled = $false
-if ($kb) {
-    $hf = @(Get-HotFix -Id $kb -ErrorAction SilentlyContinue)
-    $hist = @()
-    try {
-        $us = New-Object -ComObject Microsoft.Update.Session; $se = $us.CreateUpdateSearcher()
-        $hist = @($se.QueryHistory(0, $se.GetTotalHistoryCount()) | Where-Object { $_.Title -match $kb -and $_.ResultCode -eq 2 })
-    } catch {}
-    $patchInstalled = ($hf.Count -gt 0 -or $hist.Count -gt 0)
-    if ($patchInstalled) { Log "PATCH STATUS: $kb is installed." }
-    else { Log "PATCH STATUS: $kb not found. (Not proof it is missing; confirm with Get-HotFix.)" }
-}
+Show-FileVers
+$defK = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$defCur = Get-ItemProperty $defK -ErrorAction SilentlyContinue
+if ($defCur -and $defCur.DeferQualityUpdates -eq 1) { Log "WARNING: quality updates are deferred $($defCur.DeferQualityUpdatesPeriodInDays) day(s) by policy. This can block updates, including a manual install." }
+if ($defCur -and $defCur.WUServer) { Log "Update source policy: WSUS $($defCur.WUServer)" }
 Write-Host ''
 
 # ---------------- PROMPTS ----------------
-do { $choice = (Read-Host 'Type P for Patch or K for Keys').Trim().ToUpper() } until ($choice -in 'P','K')
+do { $choice = (Read-Host 'Type P for Patch or K for Keys (Keys is only for machineKey-theft CVEs)').Trim().ToUpper() } until ($choice -in 'P','K')
 $DryRun = Ask-YN 'Dry run (no changes made)?' $true
 Log "Choice=$choice Mode=$(if ($DryRun) {'DRY RUN'} else {'REAL RUN'})"
 
 # ---------------- PATCH ----------------
 if ($choice -eq 'P') {
-    if (-not $kb) { Log 'No matching KB. Stopping.'; return }
-    if ($patchInstalled -and -not (Ask-YN "$kb is already installed. Continue anyway?" $false)) { Log 'Stopped by user.'; return }
+    $in = (Read-Host 'CVE IDs, comma-separated (Enter = CVE-2026-142748)').Trim()
+    if (-not $in) { $in = 'CVE-2026-142748' }
+    $cves = @($in -split '[,;\s]+' | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ } | Select-Object -Unique)
+    foreach ($c in $cves) { if ($c -notmatch '^CVE-\d{4}-\d{4,}$') { throw "Not a valid CVE ID: $c" } }
+    Log "CVEs: $($cves -join ', ')"
 
-    Log "Searching the Microsoft Update Catalog for $kb..."
-    $html = (Invoke-WebRequest -UseBasicParsing -Uri "https://www.catalog.update.microsoft.com/Search.aspx?q=$kb").Content
-    $rx = [regex]"<a[^>]*id=['""]([0-9a-fA-F-]{36})_link['""][^>]*>\s*([^<]+?)\s*</a>"
-    $cands = @($rx.Matches($html) | ForEach-Object { [pscustomobject]@{ Id = $_.Groups[1].Value; Title = $_.Groups[2].Value.Trim() } } |
-        Where-Object { $_.Title -match 'x64' -and $_.Title -notmatch 'Preview' })
-    if ($cands.Count -eq 0) { throw "No x64 catalog result for $kb. Download it manually from the catalog." }
-    $pick = @($cands | Where-Object { $_.Title -match $osTag })
-    if ($pick.Count -eq 0) { $pick = $cands }
-    $cands | ForEach-Object { Log "Catalog result: $($_.Title)" }
-    $sel = $pick[0]
-    Log "Selected: $($sel.Title)"
-    if ($DryRun) { Log '[DRY RUN] Would download, verify and install the selected update.'; return }
+    $hdr = @{ Accept = 'application/json' }
+    $docs = @{}; $kbCves = @{}; $kbFixed = @{}
+    $osRx = if ($os.Caption -match 'Server (\d{4})') { "Windows Server $($Matches[1])(?! R2)" }
+            elseif ($os.Caption -match 'Windows (10|11)') { "Windows $($Matches[1])" }
+            else { [regex]::Escape(($os.Caption -replace 'Microsoft ', '').Trim()) }
+    $osTag = if ($os.Caption -match 'Server (\d{4})') { "Windows Server $($Matches[1])" } elseif ($os.Caption -match 'Windows (10|11)') { "Windows $($Matches[1])" } else { 'Windows' }
+    $netParts = @(); if ($v4name) { $netParts += [regex]::Escape($v4name) + '(?![\d])' }; if ($has35) { $netParts += '3\.5' }
+    $netRx = if ($netParts) { '\.NET Framework.*(' + ($netParts -join '|') + ')' } else { '\.NET Framework' }
 
-    $body = '[{"size":0,"languages":"","uidInfo":"' + $sel.Id + '","updateID":"' + $sel.Id + '"}]'
-    $dl = (Invoke-WebRequest -UseBasicParsing -Uri 'https://www.catalog.update.microsoft.com/DownloadDialog.aspx' -Method Post -Body @{ updateIDs = $body }).Content
-    $url = ([regex]::Matches($dl, "https?://[^'""\s]+\.(?:msu|cab)") | Select-Object -First 1).Value
-    if (-not $url) { throw 'Could not get a download link from the catalog. Download manually.' }
-    $file = Join-Path $dir ([IO.Path]::GetFileName($url))
-    Log "Downloading $url"
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
-    $sig = Get-AuthenticodeSignature -FilePath $file
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw "Signature check failed ($($sig.Status)). Not installing." }
-    Log "Downloaded and signature verified: $file"
+    foreach ($cve in $cves) {
+        Log "--- $cve ---"
+        $docId = $null
+        try {
+            $ur = (Invoke-WebRequest -UseBasicParsing -Uri "https://api.msrc.microsoft.com/cvrf/v3.0/updates/$cve" -Headers $hdr -TimeoutSec 60).Content | ConvertFrom-Json
+            $docId = @($ur.value)[0].ID
+        } catch { Log "MSRC updates lookup failed: $($_.Exception.Message)" }
+        if (-not $docId) { $docId = (Read-Host "Enter the MSRC release ID for $cve (for example 2026-Dec, Enter = skip)").Trim() }
+        if (-not $docId) { Log "Skipped $cve."; continue }
+        if (-not $docs.ContainsKey($docId)) {
+            $raw = (Invoke-WebRequest -UseBasicParsing -Uri "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/$docId" -Headers $hdr -TimeoutSec 180).Content
+            $d = $raw | ConvertFrom-Json
+            $nm = @{}; foreach ($p in @($d.ProductTree.FullProductName)) { $nm[[string]$p.ProductID] = [string]$p.Value }
+            $docs[$docId] = @{ Doc = $d; Names = $nm }
+        }
+        $names = $docs[$docId].Names
+        $vuln = @($docs[$docId].Doc.Vulnerability | Where-Object { $_.CVE -eq $cve })
+        if ($vuln.Count -eq 0) { Log "$cve not found in MSRC document $docId. Skipped."; continue }
+        $rows = @()
+        foreach ($r in @($vuln[0].Remediations | Where-Object { $_.Type -eq 2 })) {
+            $num = ("$($r.Description.Value)" -replace '\D', ''); if ($num.Length -lt 6) { continue }
+            foreach ($id in @($r.ProductID)) { $rows += [pscustomobject]@{ KB = "KB$num"; Product = $names[[string]$id]; Fixed = [string]$r.FixedBuild } }
+        }
+        $hits = @($rows | Where-Object { $_.Product -match $osRx })
+        $net = @($hits | Where-Object { $_.Product -match '\.NET Framework' })
+        if ($net.Count -gt 0) { $nf = @($net | Where-Object { $_.Product -match $netRx }); $hits = if ($nf.Count -gt 0) { $nf } else { $net } }
+        $hits | Sort-Object KB, Product -Unique | ForEach-Object { Log "MSRC match: $($_.KB) | $($_.Product) | fixed build $($_.Fixed)" }
+        if ($hits.Count -eq 0) { Log "No MSRC remediation matches this OS for $cve."; continue }
+        foreach ($h in $hits) {
+            if (-not $kbCves.ContainsKey($h.KB)) { $kbCves[$h.KB] = @(); $kbFixed[$h.KB] = @() }
+            if ($kbCves[$h.KB] -notcontains $cve) { $kbCves[$h.KB] += $cve }
+            foreach ($m in [regex]::Matches($h.Fixed, '\d+(\.\d+){3}')) { $kbFixed[$h.KB] += $m.Value }
+        }
+    }
+    if ($kbCves.Count -eq 0) { Log 'No KBs found. Nothing to install.'; return }
 
-    Log 'Installing...'
-    $p = Start-Process wusa.exe -ArgumentList "`"$file`" /quiet /norestart" -Wait -PassThru
-    Log "wusa exit code $($p.ExitCode) (0 = ok, 3010 = ok, reboot needed, 2359302 = already installed)"
-    if ($p.ExitCode -notin 0, 3010, 2359302) { throw 'Install failed. Review the exit code and the Windows Update log.' }
-    if (@(Get-HotFix -Id $kb -ErrorAction SilentlyContinue).Count -gt 0) { Log "Confirmed: $kb is installed." }
-    else { Log "$kb is not listed yet. It may show after a reboot; confirm with Get-HotFix -Id $kb." }
-    if (Ask-YN 'Reboot now?' $false) { Log 'Rebooting.'; Restart-Computer -Force }
-    else { Log 'Reboot skipped. Reboot before running the Keys step.' }
+    # File-version gate: a KB is needed unless every parseable fixed build is already met
+    function Test-KbNeeded($kb) {
+        $fixes = @($kbFixed[$kb] | Select-Object -Unique)
+        if ($fixes.Count -eq 0) { return $true }
+        $checked = $false
+        foreach ($fb in $fixes) {
+            $have = if ($fb -like '4.*') { Get-FileVer "$fw\v4.0.30319\mscorlib.dll" } elseif ($fb -like '2.*') { Get-FileVer "$fw\v2.0.50727\mscorlib.dll" } else { $null }
+            if ($have) { $checked = $true; if ([version]$have -lt [version]$fb) { return $true } }
+        }
+        return (-not $checked)
+    }
+    $need = @()
+    Log '--- KB status (file-version check against MSRC fixed builds) ---'
+    foreach ($kb in @($kbCves.Keys | Sort-Object)) {
+        $n = Test-KbNeeded $kb
+        Log "$kb covers $($kbCves[$kb] -join ', '); fixed build(s): $((@($kbFixed[$kb] | Select-Object -Unique)) -join ', '); $(if ($n) { 'NEEDED' } else { 'already satisfied, skipped' })"
+        if ($n) { $need += $kb }
+    }
+    if ($need.Count -eq 0) { Log 'All matched KBs are satisfied by the installed file versions. Nothing to install.'; return }
+    $sel = @(); foreach ($kb in $need) { if (Ask-YN "Install $kb ?" $true) { $sel += $kb } }
+    if ($sel.Count -eq 0) { Log 'Nothing selected.'; return }
+    if ($DryRun) { Log "[DRY RUN] Would install: $($sel -join ', ') (Windows Update Agent first, catalog as fallback)."; return }
+
+    $restoreDefer = $null
+    if ($defCur -and $defCur.DeferQualityUpdates -eq 1 -and $defCur.DeferQualityUpdatesPeriodInDays -gt 0) {
+        if (Ask-YN "Deferral is $($defCur.DeferQualityUpdatesPeriodInDays) days. Set it to 0 for the install and restore it afterward?" $true) {
+            $restoreDefer = $defCur.DeferQualityUpdatesPeriodInDays
+            Set-ItemProperty $defK DeferQualityUpdatesPeriodInDays 0
+            Log "Deferral set to 0 (will restore to $restoreDefer)."
+        }
+    }
+    $reboot = $false
+    try {
+        # 1. Windows Update Agent
+        $s = New-Object -ComObject Microsoft.Update.Session
+        $res = $s.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+        $col = New-Object -ComObject Microsoft.Update.UpdateColl; $viaCatalog = @()
+        foreach ($kb in $sel) {
+            $m = @($res.Updates | Where-Object { ($_.KBArticleIDs | ForEach-Object { "KB$_" }) -contains $kb -or $_.Title -match $kb })
+            if ($m.Count -gt 0) { foreach ($u in $m) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$col.Add($u); Log "Windows Update offers: $($u.Title)" } }
+            else { Log "$kb not offered by the update source; will use the catalog."; $viaCatalog += $kb }
+        }
+        if ($col.Count -gt 0) {
+            Log 'Downloading via Windows Update...'
+            $dn = $s.CreateUpdateDownloader(); $dn.Updates = $col
+            if ($dn.Download().ResultCode -ne 2) { throw 'Windows Update download failed.' }
+            Log 'Installing via Windows Update...'
+            $ins = $s.CreateUpdateInstaller(); $ins.Updates = $col; $ins.ForceQuiet = $true; $r = $ins.Install()
+            for ($i = 0; $i -lt $col.Count; $i++) { Log ("{0} | result {1} (2=ok)" -f $col.Item($i).Title, $r.GetUpdateResult($i).ResultCode) }
+            if ($r.RebootRequired) { $reboot = $true }
+        }
+        # 2. Catalog fallback
+        foreach ($kb in $viaCatalog) {
+            Log "Searching the Microsoft Update Catalog for $kb..."
+            $html = (Invoke-WebRequest -UseBasicParsing -Uri "https://www.catalog.update.microsoft.com/Search.aspx?q=$kb").Content
+            $rx = [regex]"<a[^>]*id=['""]([0-9a-fA-F-]{36})_link['""][^>]*>\s*([^<]+?)\s*</a>"
+            $cands = @($rx.Matches($html) | ForEach-Object { [pscustomobject]@{ Id = $_.Groups[1].Value; Title = $_.Groups[2].Value.Trim() } } |
+                Where-Object { $_.Title -match 'x64' -and $_.Title -notmatch 'Preview' } | Sort-Object Id -Unique)
+            if ($cands.Count -eq 0) { Log "No x64 catalog result for $kb. Download it manually."; continue }
+            $pref = @($cands | Where-Object { $_.Title -match $osTag })
+            if ($pref.Count -gt 0) { $cands = @($pref) + @($cands | Where-Object { $_ -notin $pref }) }
+            for ($i = 0; $i -lt $cands.Count; $i++) { Write-Host ("  [{0}] {1}" -f ($i + 1), $cands[$i].Title) }
+            $n = (Read-Host "$kb : pick the update for this server (1-$($cands.Count), Enter = 1)").Trim()
+            $pick = $cands[$(if ($n -match '^\d+$' -and [int]$n -ge 1 -and [int]$n -le $cands.Count) { [int]$n - 1 } else { 0 })]
+            Log "$kb selected: $($pick.Title)"
+            $body = '[{"size":0,"languages":"","uidInfo":"' + $pick.Id + '","updateID":"' + $pick.Id + '"}]'
+            $dl = (Invoke-WebRequest -UseBasicParsing -Uri 'https://www.catalog.update.microsoft.com/DownloadDialog.aspx' -Method Post -Body @{ updateIDs = $body }).Content
+            $urls = @([regex]::Matches($dl, "https?://[^'""\s]+\.(?:msu|cab)") | ForEach-Object { $_.Value } | Select-Object -Unique)
+            $urls | ForEach-Object { Log "Catalog link: $_" }
+            $url = $urls | Where-Object { $_ -match $kb.ToLower() } | Select-Object -First 1
+            if (-not $url) { Log "No download link contains $kb. Download it manually."; continue }
+            $file = Join-Path $dir ([IO.Path]::GetFileName($url))
+            Log "Downloading $url"
+            try { Start-BitsTransfer -Source $url -Destination $file }
+            catch { Log "BITS failed ($($_.Exception.Message)), using WebClient."; (New-Object Net.WebClient).DownloadFile($url, $file) }
+            Log ("Downloaded {0:N1} MB" -f ((Get-Item $file).Length / 1MB))
+            $sig = Get-AuthenticodeSignature -FilePath $file
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { Log "Signature check failed for $kb ($($sig.Status)). Not installing."; continue }
+            $p = Start-Process wusa.exe -ArgumentList "`"$file`" /quiet /norestart" -Wait -PassThru
+            Log "$kb wusa exit code $($p.ExitCode) (0 = ok, 3010 = ok reboot needed, 2359302 = already installed, 2149842967 = not applicable)"
+            if ($p.ExitCode -eq 3010) { $reboot = $true }
+            elseif ($p.ExitCode -notin 0, 2359302) { Log "WARNING: $kb did not install cleanly. Check C:\Windows\Logs\CBS\CBS.log." }
+        }
+    } finally {
+        if ($restoreDefer) { Set-ItemProperty $defK DeferQualityUpdatesPeriodInDays $restoreDefer; Log "Deferral restored to $restoreDefer." }
+    }
+
+    Show-FileVers
+    foreach ($kb in $sel) { Log "$kb : $(if (Test-KbNeeded $kb) { 'file versions still below the MSRC fixed build (reboot, then run P again to recheck)' } else { 'file versions now meet the MSRC fixed build' })" }
+    if (Ask-YN 'Reboot now?' $reboot) { Log 'Rebooting.'; Restart-Computer -Force }
+    else { Log 'Reboot skipped. Reboot, then run P again to verify before the Keys step.' }
     return
 }
 
